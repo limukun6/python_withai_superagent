@@ -370,9 +370,78 @@ def grade(out):
         print(k,{a:ar.get('outer',ar['inner']['oof_accuracy']) for a,ar in d['arms'].items()},d['paired'],flush=True)
 
 
+def memorisation_diagnostic(out):
+    """Compare the best exact-row lookup on seen answers with the same rule on unseen rows."""
+    from collections import Counter, defaultdict
+    results = read(out/'results.json')
+    checks = {}
+    for case in TASKS:
+        folder = out/case/'full_pool'
+        task = load_training_task(folder/'training.zip')
+        keys = [tuple(map(str, row)) for row in task.X_train]
+        answers = defaultdict(Counter)
+        for key, label in zip(keys, task.y_train, strict=True):
+            answers[key][label] += 1
+        seen_correct = sum(max(counts.values()) for counts in answers.values())
+        inner = results['cases'][case]['arms']['full_pool']['inner']
+        matched = correct = 0
+        for i in range(len(inner['folds'])):
+            name = 'primary' if i == 0 else f'confirmation_{i}'
+            split = read(folder/'run/agent'/(name+'_split.json'))
+            fit, held = split['fit'], split['held']
+            training_keys = {keys[j] for j in fit}
+            matched += sum(keys[j] in training_keys for j in held)
+            classes, counts = np.unique(task.y_train[fit], return_counts=True)
+            correct += int(np.sum(task.y_train[held] == classes[np.argmax(counts)]))
+        require(matched == 0 and correct == inner['lookup_only_correct'], 'Exact lookup control differs from the fold audit')
+        checks[case] = dict(rows=len(keys), distinct_literal_feature_rows=len(answers),
+                            best_exact_lookup_correct_on_seen=seen_correct, held_rows_found_in_training=matched,
+                            held_correct_from_training_majorities=correct, agent_oof_correct=inner['oof_correct'])
+    save(out/'memorisation_diagnostic.json', dict(selection_affected=False, cases=checks))
+
+
+def completion(out):
+    """Summarise physical fits, prediction receipts and the final-refit allowance for each decision."""
+    results = read(out/'results.json')
+    runs = {}
+    total = 0
+    for case in TASKS:
+        runs[case] = {}
+        for arm in ARMS:
+            folder = out/case/arm
+            native = folder/'run/agent'
+            receipt = results['cases'][case]['arms'][arm]['run']
+            for stage in ('predict', 'reload'):
+                prediction = read(folder/stage/'prediction_manifest.json')
+                require(prediction['test_labels_read'] is False and prediction['delivery_status']=='completed'
+                        and prediction['prediction_sha256']==receipt['predictions']==digest(folder/stage/'predictions.csv')
+                        and prediction['prediction_count']==receipt['prediction_rows'], 'Unverified prediction receipt')
+            choices = read(native/'decisions.json')
+            history = read(native/'history.json')
+            require(len(choices)==len(history)+1 and choices[-1]['action']=='stop', 'Decision history incomplete')
+            limit = read(folder/'launch.json')['fit_limit']
+            bounds, margins = [], []
+            for i, (decision, trial) in enumerate(zip(choices[:-1], history, strict=True)):
+                require(decision['candidate']==trial['candidate'], 'Feedback order differs')
+                if trial['status']=='completed':
+                    # Each reservation bounds that candidate's final refit. A vote can include at most three.
+                    bounds.append(decision['forecast']['reserved_refits'])
+                    worst_vote=sum(sorted(bounds, reverse=True)[:3])
+                    margins.append(limit-choices[i+1]['fits_before']-worst_vote)
+            fits=observed_fits(folder/'worker_fits.jsonl')+observed_fits(folder/'refit_fits.jsonl')
+            require(fits==receipt['candidate_fits_including_search_refit']+receipt['additional_matched_refit'],
+                    'Aggregate training count differs')
+            total+=fits
+            runs[case][arm]=dict(physical_fits=fits, successful_candidates=len(margins),
+                                min_fits_left_beyond_any_electable_vote=min(margins), verified_prediction_receipts=2)
+    save(out/'completion.json', dict(protocol=results['protocol'], results=digest(out/'results.json'), runs=runs,
+         physical_fits=total, model_api_requests=results['model_api'], official_test_access=False,
+         memorisation_diagnostic=digest(out/'memorisation_diagnostic.json')))
+
+
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase',choices=['pool','prepare','all','arm','refit','grade'])
+    parser.add_argument('phase',choices=['pool','prepare','all','arm','refit','grade','complete'])
     for name in ('out','previous','weights','bank','runtime','source','training','destination'):
         parser.add_argument('--'+name,type=lambda v:Path(v).resolve())
     parser.add_argument('--case',choices=TASKS)
@@ -387,6 +456,9 @@ if __name__=='__main__':
         refit_locked(args.source,args.training,args.destination)
     elif args.phase=='grade':
         grade(args.out)
+    elif args.phase=='complete':
+        memorisation_diagnostic(args.out)
+        completion(args.out)
     elif args.phase=='arm':
         run_arm(args,args.case,args.arm)
     else:

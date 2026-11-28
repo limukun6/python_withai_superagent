@@ -112,7 +112,7 @@ def choose_with_flash(client, logger, menu, caps, profile, metric, history, rema
     return dict(menu[index],reason=proposal['reason'][:1000],cited_trials=refs)
 
 
-def freeze_model(task, spec, metric, choice, executor, directory, log, timeout, *, challenger=False, challenger_prefix='challenger_', provisional_total=None):
+def freeze_model(task, spec, metric, choice, executor, directory, log, timeout, *, challenger=False, challenger_prefix='challenger_', provisional_total=None, component_weights=None):
     members = choice['members']
     if 'linear_only' in spec.get('method_restrictions',()) and len(members)!=1:
         raise ValueError('The task requires a single linear model')
@@ -130,6 +130,9 @@ def freeze_model(task, spec, metric, choice, executor, directory, log, timeout, 
         models.append(model)
     family = members[0] if len(members)==1 else 'equal_soft_vote'
     model = models[0] if len(models)==1 else SoftVoteModel(task.kind,models,np.asarray(metric.labels))
+    if component_weights is not None and len(members)>1:
+        model=SoftVoteModel(task.kind,models,np.asarray(metric.labels),tuple(component_weights))
+        family='feedback_weighted_vote'
     destination = directory/(prefix + 'selected_model.joblib')
     joblib.dump(dict(kind=task.kind,candidate=family,model=model),destination)
     if not challenger:
@@ -140,6 +143,8 @@ def freeze_model(task, spec, metric, choice, executor, directory, log, timeout, 
                      fold_scores=choice['evidence']['scores'],test_accessed=False,refit=True,training_rows=len(task.y_train),
                      model_format='candidate_bundle_v1',model_file=destination.name,model_sha256=sha(destination),
                      task_spec_sha256=sha(directory/'task_spec.json'))
+    if component_weights is not None:
+        selection.update(weights=list(component_weights),selection_metric='complete grouped out-of-fold feedback')
     if provisional_total is not None:
         probe=take(task.X_train,np.linspace(0,len(task.y_train)-1,min(8,len(task.y_train)),dtype=int))
         restored=joblib.load(destination)['model']
@@ -185,8 +190,10 @@ def _train(package, directory, *, fit_limit=10, seed=18643, wall=1200., timeout=
           interpretation='fallback', prediction_package=None, semantic_artifact_from=None, await_first_delivery=False):
     from . import feedback_reflection as feedback
     prior_feedback = feedback.load_memory(reflection_history)
-    if type(fit_limit) is not int or not 2<=fit_limit<=64 or not all(math.isfinite(t) and t>0 for t in (wall,timeout)):
-        raise ValueError('Need 2–64 physical fits including refits and positive finite deadlines')
+    crossfit=feedback_reflection=='grouped-crossfit'
+    max_fits=256 if crossfit else 64
+    if type(fit_limit) is not int or not 2<=fit_limit<=max_fits or not all(math.isfinite(t) and t>0 for t in (wall,timeout)):
+        raise ValueError(f'Need 2–{max_fits} physical fits including refits and positive finite deadlines')
     directory = Path(directory).resolve()
     rule = load_rule(exploration_rule) if exploration_rule is not None else None
     directory.mkdir(parents=True,exist_ok=False)
@@ -294,6 +301,9 @@ def _train(package, directory, *, fit_limit=10, seed=18643, wall=1200., timeout=
             expanded=partitions(task,seed,names=(*STANDARD_FOLDS,*EXTRA_FOLDS))
             recruitment_folds={k:expanded[k] for k in EXTRA_FOLDS if k in expanded}
             folds={k:v for k,v in expanded.items() if k not in recruitment_folds}
+        elif crossfit:
+            from .crossfit_groups import folds as complete_grouped_partitions
+            folds=complete_grouped_partitions(task,seed)
         else:
             folds=verified_windows(task,seed,partitions) if opening_enabled else partitions(task,seed)
     payloads = {}
@@ -350,6 +360,9 @@ def _train(package, directory, *, fit_limit=10, seed=18643, wall=1200., timeout=
                 log.event('postselection_review_available',reserved_fits=recruitment_reserve,core_fit_limit=core_limit)
         generator=MethodSpace(spec,profile,directory)
         executor=Executor(directory,{},metric,start,wall,timeout,fit_limit,log,restrictions=spec.get('method_restrictions',()))
+        if crossfit:
+            from .crossfit_feedback import run as grouped_search
+            return grouped_search(task,spec,metric,folds,payloads,profile,static,executor,log,directory,timeout,flash)
         history,decisions,blocked=[],[],set()
         observed={f:{} for f in folds}
         flash_available=flash is not None and not feedback_reflection

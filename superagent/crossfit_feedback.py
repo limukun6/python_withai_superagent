@@ -18,9 +18,13 @@ def measured(metric,labels,prediction,probabilities=None):
     return metric.evaluate(labels,prediction,probabilities,metric.labels if probabilities is not None else None)['score']
 
 
-def election(metric,evidence,fold_id,caps,allow_vote):
+def election(metric,evidence,fold_id,caps,allow_vote,*,refit_limit=None):
     """Require cross-fold agreement before increasing the number of fitted components."""
     names=sorted(evidence,key=option_keys(caps,evidence).__getitem__)
+    if refit_limit is not None:
+        names=[name for name in names if caps[name]['refit_classifier_fits']<=refit_limit]
+        if not names:
+            raise ValueError('No measured candidate can be refitted with the remaining fits')
     labels=evidence[names[0]]['labels']
     classes=np.asarray(metric.labels)
     base=max(names,key=lambda n:evidence[n]['score'])
@@ -33,9 +37,11 @@ def election(metric,evidence,fold_id,caps,allow_vote):
     decisions=[]
     while allow_vote and proba is not None and len(members)<3:
         proposals=[]
+        remaining=(refit_limit-sum(caps[n]['refit_classifier_fits'] for n in members)
+                   if refit_limit is not None else None)
         for name in names:
             other=evidence[name]['probabilities']
-            if name in members or other is None:
+            if name in members or other is None or (remaining is not None and caps[name]['refit_classifier_fits']>remaining):
                 continue
             for share in (.25,.5,.75):
                 merged=(1-share)*proba+share*other
@@ -188,7 +194,8 @@ def run(task,spec,metric,folds,payloads,profile,static,executor,log,directory,ti
                             search_score=value,train_score=float(np.mean(scores)),training_seconds=sum(r['seconds'] for r in records),
                             oof_rows=len(y),coverage_min=int(covered.min()),coverage_max=int(covered.max()),
                             oof_file=artifact.name,oof_sha256=sha(artifact),folds=records))
-        best=election(metric,completed,fold_id,caps,allow_vote)
+        best=election(metric,completed,fold_id,caps,allow_vote,
+                      refit_limit=executor.limit-executor.accounting()['attempted_classifier_fits'])
         if best['utility']>best_seen+.001:
             best_seen=best['utility']
             stagnation=0

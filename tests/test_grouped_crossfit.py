@@ -73,7 +73,7 @@ class GroupFoldTests(unittest.TestCase):
         y=np.tile([0,1,1,0],5)
         fid=np.repeat(np.arange(5),4)
         metric=MetricSpec('accuracy',(0,1))
-        caps={k:{'params':{'name':k}} for k in ('one','two')}
+        caps={k:{'params':{'name':k}, 'refit_classifier_fits':1} for k in ('one','two')}
         def row(margin):
             scores=np.column_stack([1-margin,margin])
             predicted=scores.argmax(axis=1)
@@ -87,6 +87,9 @@ class GroupFoldTests(unittest.TestCase):
         self.assertEqual(result['utility'],1)
         self.assertEqual(set(result['members']),set(caps))
         self.assertTrue(all(s['leave_one_fold_out_nominations']>=3 for s in result['evidence']['blend_steps']))
+        affordable=election(metric,{'one':row(first),'two':row(second)},fid,caps,True,refit_limit=1)
+        self.assertEqual(len(affordable['members']),1)
+        self.assertLess(affordable['utility'],result['utility'])
         # Both solutions memorise/err on the same rows. A second identical vote offers no improvement.
         memorised=election(metric,{'one':row(first),'two':row(first)},fid,caps,True)
         self.assertEqual(len(memorised['members']),1)
